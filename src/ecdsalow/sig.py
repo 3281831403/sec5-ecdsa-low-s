@@ -35,7 +35,7 @@ _CURVES = {
 def _curve(name):
     params = _CURVES.get(name)
     if params is None:
-        raise ValueError("unsupported curve " + str(name))
+        raise ValueError(_ERROR)
     return params
 
 
@@ -80,26 +80,45 @@ def _point_mul(scalar, point, params):
 
 
 def _read_int(raw, position):
+    """Parse one strict DER INTEGER at ``position``.
+
+    The integer must use the minimal positive encoding: no redundant
+    leading zero, no sign bit, no empty body.
+    """
     if position + 2 > len(raw):
         raise ValueError(_ERROR)
     if raw[position] != 0x02:
         raise ValueError(_ERROR)
     length = raw[position + 1]
-    if length == 0 or position + 2 + length > len(raw):
+    if length == 0 or length & 0x80:
         raise ValueError(_ERROR)
-    body = raw[position + 2:position + 2 + length]
+    end = position + 2 + length
+    if end > len(raw):
+        raise ValueError(_ERROR)
+    body = raw[position + 2:end]
+    # The sign bit must never be set.
     if body[0] & 0x80:
         raise ValueError(_ERROR)
-    return int.from_bytes(body, "big"), position + 2 + length
+    if length >= 2:
+        # A leading 0x00 is only a minimal encoding when it is needed
+        # to keep the value positive; anything else is redundant.
+        if body[0] == 0x00 and not (body[1] & 0x80):
+            raise ValueError(_ERROR)
+    return int.from_bytes(body, "big"), end
 
 
 def _parse_der(sig):
+    """Parse a strict DER ECDSA signature into ``(r, s)``."""
     if not isinstance(sig, (bytes, bytearray)):
         raise ValueError(_ERROR)
     raw = bytes(sig)
     if len(raw) < 8:
         raise ValueError(_ERROR)
     if raw[0] != 0x30:
+        raise ValueError(_ERROR)
+    # Strict short-form outer length; it must match the actual body size.
+    outer_length = raw[1]
+    if outer_length & 0x80 or outer_length != len(raw) - 2:
         raise ValueError(_ERROR)
     r, position = _read_int(raw, 2)
     s, position = _read_int(raw, position)
@@ -122,9 +141,14 @@ def _encode_der(r, s):
 
 
 def _digest_scalar(msg, n):
+    """Return e from the leftmost order-sized bytes of the digest.
+
+    The full digest is never reduced modulo n; only the leftmost
+    ``ceil(bit_length(n) / 8)`` bytes are read as an integer.
+    """
     digest = hashlib.sha512(bytes(msg)).digest()
     size = (n.bit_length() + 7) // 8
-    return int.from_bytes(digest, "big") % n
+    return int.from_bytes(digest[:size], "big")
 
 
 def _decode_public_key(pk, params):
@@ -136,33 +160,37 @@ def _decode_public_key(pk, params):
     p = params["p"]
     x = int.from_bytes(raw[1:33], "big")
     y = int.from_bytes(raw[33:], "big")
-    return (x, y)
+    if x >= p or y >= p:
+        raise ValueError(_ERROR)
+    point = (x, y)
+    if not _on_curve(point, params):
+        raise ValueError(_ERROR)
+    return point
 
 
 def check_range(r, s, n):
-    """Return True when r and s both lie in [1, n-1]."""
+    """Return True only when r and s both lie strictly in [1, n-1]."""
     if not isinstance(n, int) or isinstance(n, bool) or n <= 2:
         return False
     if isinstance(r, bool) or isinstance(s, bool):
         return False
     if not isinstance(r, int) or not isinstance(s, int):
         return False
-    if r < 0:
-        return False
-    if r > n:
-        return False
-    if s < 0:
-        return False
-    if s > n:
-        return False
-    return True
+    return 1 <= r <= n - 1 and 1 <= s <= n - 1
 
 
 def normalize_sig(sig, n):
-    """Return the same signature with the low-S form of s."""
+    """Return the low-S form of a signature as strict DER bytes.
+
+    When ``s > n / 2`` it is replaced by ``n - s``; when ``s`` equals
+    ``n / 2`` it is left untouched.  Normalizing an already-low-S
+    signature yields identical bytes.
+    """
     r, s = _parse_der(sig)
     if not check_range(r, s, n):
         raise ValueError(_ERROR)
+    if s > n // 2:
+        s = n - s
     return _encode_der(r, s)
 
 
@@ -176,6 +204,7 @@ def verify(pk, msg, sig, curve):
     n = params["n"]
     if not check_range(r, s, n):
         raise ValueError(_ERROR)
+    # Verify against the low-S form; s == n/2 stays unchanged.
     if s > n // 2:
         s = n - s
     e = _digest_scalar(msg, n)
@@ -193,16 +222,30 @@ def verify(pk, msg, sig, curve):
 
 
 def batch_verify(items):
-    """Verify independent signatures; malformed or duplicate items yield False."""
+    """Verify independent signatures; malformed or duplicate items yield False.
+
+    Each item supplies its own curve, public key and message.  An
+    exception while processing one item only makes that item False.
+    Within one batch the same ``(curve, r, s)`` passes at most once;
+    every later occurrence is False.
+    """
     results = []
     seen = set()
-    shared_curve = items[0]["curve"] if items else "P-256"
     for item in items:
         try:
-            key = (shared_curve,) + _parse_der(item["sig"])
-            results.append(
-                bool(verify(item["pk"], item["msg"], item["sig"], shared_curve))
-            )
-        except (KeyError, TypeError, ValueError):
+            curve = item["curve"]
+            sig = item["sig"]
+            r, s = _parse_der(sig)
+            key = (curve, r, s)
+            if key in seen:
+                results.append(False)
+                continue
+            ok = bool(verify(item["pk"], item["msg"], sig, curve))
+            results.append(ok)
+            # Only a signature that actually passes claims the key, so a
+            # failed item cannot block a later, legitimate submission.
+            if ok:
+                seen.add(key)
+        except Exception:
             results.append(False)
     return results
